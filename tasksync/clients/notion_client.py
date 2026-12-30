@@ -159,35 +159,45 @@ class NotionClient:
         if not content:
             return
         
-        # First, get existing blocks to delete them
         url = f"https://api.notion.com/v1/blocks/{page_id}/children"
-        response = self._http_client.get(url)
-        response.raise_for_status()
-        existing_blocks = response.json().get("results", [])
         
-        # Delete existing blocks
-        for block in existing_blocks:
-            block_id = block.get("id")
-            if block_id:
-                delete_url = f"https://api.notion.com/v1/blocks/{block_id}"
-                self._http_client.delete(delete_url)
+        # Collect the old blocks, across all pages of the listing
+        old_block_ids = []
+        params: dict[str, Any] = {"page_size": 100}
+        while True:
+            response = self._http_client.get(url, params=params)
+            response.raise_for_status()
+            data = response.json()
+            old_block_ids += [block["id"] for block in data.get("results", []) if block.get("id")]
+            if not data.get("has_more"):
+                break
+            params["start_cursor"] = data["next_cursor"]
         
-        # Add new content as paragraph blocks
-        # Split content into paragraphs
-        paragraphs = content.split("\n")
-        children = []
-        for para in paragraphs:
-            if para.strip():  # Skip empty lines
-                children.append({
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {
-                        "rich_text": [{"type": "text", "text": {"content": para}}]
-                    }
-                })
+        # Add the new content as paragraph blocks. Notion takes at most 2000
+        # characters per text and 100 blocks per request.
+        children = [
+            {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {
+                    "rich_text": [
+                        {"type": "text", "text": {"content": para[i:i + 2000]}}
+                        for i in range(0, len(para), 2000)
+                    ]
+                }
+            }
+            for para in content.split("\n")
+            if para.strip()  # Skip empty lines
+        ]
+        if not children:
+            return
+        for start in range(0, len(children), 100):
+            self._http_client.patch(url, json={"children": children[start:start + 100]}).raise_for_status()
         
-        if children:
-            self._http_client.patch(url, json={"children": children})
+        # Remove the old blocks only once the new text is saved, so a failed
+        # request can leave text twice but never lose it.
+        for block_id in old_block_ids:
+            self._http_client.delete(f"https://api.notion.com/v1/blocks/{block_id}").raise_for_status()
     
     def _query_database(self, database_id: str, start_cursor: str | None = None, page_size: int = 100) -> dict:
         """Query a database using direct HTTP request.

@@ -277,10 +277,16 @@ class SyncEngine:
                     tt_task = ticktick_by_id[sync_task.ticktick_id]
                     self._sync_linked_task(sync_task, tt_task, stats)
                 else:
-                    # Task has TickTick ID but not found in TickTick
-                    # This means it was completed in TickTick (completed tasks disappear from API)
-                    if sync_task.status != "Done":
-                        logger.info(f"Task completed in TickTick (missing from API): {sync_task.title}")
+                    # The project listing leaves out completed tasks, but also moved and
+                    # deleted ones, and it can come back empty. Only TickTick saying that
+                    # this task is completed may mark it done.
+                    if TickTickClient.is_completed_status(sync_task.status):
+                        continue
+                    remote = self.ticktick.get_task(sync_task.ticktick_id)
+                    if remote is None:
+                        logger.warning(f"Not found in the TickTick project, left unchanged: {sync_task.title}")
+                    elif TickTickClient.ticktick_is_done(remote):
+                        logger.info(f"Task completed in TickTick: {sync_task.title}")
                         self.notion.update_task_in_sync_db(sync_task.id, {
                             "status": "Done",
                             "last_synced": self._now_iso(),

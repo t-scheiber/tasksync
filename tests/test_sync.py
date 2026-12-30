@@ -4,6 +4,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
+import requests
+
 from tasksync.clients.notion_client import NotionClient, NotionTask
 from tasksync.clients.ticktick_client import TickTickClient, TickTickTask
 from tasksync.sync.engine import SyncEngine, SyncStats
@@ -101,6 +103,24 @@ class SyncDecisions(unittest.TestCase):
         self.assertIn('last_synced', changes)
         self.assertEqual(self.stats.sync_to_ticktick_created, 1)
 
+    def test_task_missing_from_the_listing_is_done_only_if_ticktick_says_so(self):
+        self.notion.get_tasks_from_sync_db.return_value = [self.task]
+        self.ticktick.get_tasks.return_value = []
+        for remote, expected in ((None, 0), (self.remote, 0), (replace(self.remote, status=2), 1)):
+            with self.subTest(remote=remote and remote.status):
+                self.notion.update_task_in_sync_db.reset_mock()
+                self.ticktick.get_task.return_value = remote
+                self.engine._sync_with_ticktick(self.stats)
+                self.assertEqual(self.notion.update_task_in_sync_db.call_count, expected)
+        self.assertEqual(self.notion.update_task_in_sync_db.call_args.args[1]['status'], 'Done')
+
+    def test_cancelled_task_missing_from_the_listing_stays_cancelled(self):
+        self.notion.get_tasks_from_sync_db.return_value = [replace(self.task, status='Cancelled/No need')]
+        self.ticktick.get_tasks.return_value = []
+        self.engine._sync_with_ticktick(self.stats)
+        self.ticktick.get_task.assert_not_called()
+        self.notion.update_task_in_sync_db.assert_not_called()
+
 
 class TickTickPayload(unittest.TestCase):
     def test_parse_preserves_utc_date_and_completed_state(self):
@@ -126,6 +146,38 @@ class TickTickPayload(unittest.TestCase):
         client._request.assert_called_with('POST', '/task/task-1', {
             'id': 'task-1', 'title': 'Existing title', 'projectId': 'existing-project', 'priority': 5,
         })
+
+    def test_get_task_reports_only_a_404_as_missing(self):
+        client = object.__new__(TickTickClient)
+        client.project_id = 'project-1'
+        client._request = Mock(side_effect=requests.HTTPError(response=Mock(status_code=404)))
+        self.assertIsNone(client.get_task('task-1'))
+        client._request.assert_called_with('GET', '/project/project-1/task/task-1')
+        client._request.side_effect = requests.HTTPError(response=Mock(status_code=503))
+        with self.assertRaises(requests.HTTPError):
+            client.get_task('task-1')
+
+
+class PageContent(unittest.TestCase):
+    def setUp(self):
+        self.client = object.__new__(NotionClient)
+        self.http = self.client._http_client = Mock()
+        self.http.get.side_effect = [
+            Mock(json=lambda: {'results': [{'id': 'old-1'}], 'has_more': True, 'next_cursor': 'next'}),
+            Mock(json=lambda: {'results': [{'id': 'old-2'}], 'has_more': False}),
+        ]
+
+    def test_new_text_is_saved_before_any_old_block_is_removed(self):
+        self.client.set_page_content('page-1', 'First\n\n' + 'x' * 2001)
+        self.assertEqual([call[0] for call in self.http.method_calls], ['get', 'get', 'patch', 'delete', 'delete'])
+        children = self.http.patch.call_args.kwargs['json']['children']
+        self.assertEqual([[len(t['text']['content']) for t in c['paragraph']['rich_text']] for c in children], [[5], [2000, 1]])
+
+    def test_failed_save_keeps_the_old_text(self):
+        self.http.patch.return_value.raise_for_status.side_effect = RuntimeError('Service unavailable')
+        with self.assertRaises(RuntimeError):
+            self.client.set_page_content('page-1', 'New text')
+        self.http.delete.assert_not_called()
 
 
 if __name__ == '__main__':
