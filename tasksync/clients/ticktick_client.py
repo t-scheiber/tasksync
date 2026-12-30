@@ -260,6 +260,21 @@ class TickTickClient:
         logger.info(f"Found {len(tasks)} tasks in TickTick")
         return tasks
     
+    def get_task(self, task_id: str, project_id: str | None = None) -> TickTickTask | None:
+        """Get one task, completed or not.
+        
+        Returns:
+            The task, or None if TickTick has no such task in the project.
+        """
+        pid = project_id or self.project_id
+        try:
+            response = self._request("GET", f"/project/{pid}/task/{task_id}")
+        except requests.HTTPError as error:
+            if error.response is not None and error.response.status_code == 404:
+                return None
+            raise
+        return self._parse_task(response) if response and response.get("id") else None
+    
     def create_task(
         self,
         title: str,
